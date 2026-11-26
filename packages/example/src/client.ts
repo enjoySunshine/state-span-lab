@@ -1,32 +1,57 @@
 import '@colyseus/sdk/debug';
-import { Client, Callbacks, Room } from '@colyseus/sdk';
+import { Client, Room } from '@colyseus/sdk';
 
 import type { server } from './server/vite.ts';
 import type { MyRoom } from './MyRoom.ts';
+import { drawPlayers, type PlayerStateLike } from './canvasPlayers.ts';
 
-const logElement = document.querySelector<HTMLPreElement>('#log');
-const button = document.querySelector<HTMLButtonElement>('#connect');
-const statusEl = document.querySelector<HTMLSpanElement>('#status');
-const canvas = document.querySelector<HTMLCanvasElement>('#game');
-const ctx = canvas?.getContext('2d');
+export { drawPlayers } from './canvasPlayers.ts';
 
-let room: Room<MyRoom> | null;
-const players = new Map<string, { x: number; y: number }>();
+const doc = typeof document === 'undefined' ? undefined : document;
+const logElement = doc?.querySelector<HTMLPreElement>('#log') ?? null;
+const button = doc?.querySelector<HTMLButtonElement>('#connect') ?? null;
+const statusEl = doc?.querySelector<HTMLSpanElement>('#status') ?? null;
+const canvas = doc?.querySelector<HTMLCanvasElement>('#game') ?? null;
+const ctx = canvas?.getContext('2d') ?? null;
+
+let room: Room<MyRoom> | null = null;
+
+function draw() {
+  if (ctx && canvas) {
+    drawPlayers(
+      ctx,
+      canvas,
+      room?.state as PlayerStateLike | undefined,
+      room?.sessionId,
+    );
+  }
+
+  requestAnimationFrame(draw);
+}
+
+// One persistent render loop for the single 800×600 canvas, regardless of how
+// many players join or whether the connection is replaced.
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(draw);
+}
 
 // HTTP endpoint buttons — work without a room connection
-const httpClient = new Client<typeof server>(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
+const httpEndpoint = typeof location === 'undefined'
+  ? 'http://localhost'
+  : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
+const httpClient = new Client<typeof server>(httpEndpoint);
 
-document.getElementById('btn-hello')?.addEventListener('click', async () => {
+doc?.getElementById('btn-hello')?.addEventListener('click', async () => {
   const res = await httpClient.http.get('/hello');
   log(`/hello: ${JSON.stringify(res.data)}`);
 });
 
-document.getElementById('btn-time')?.addEventListener('click', async () => {
+doc?.getElementById('btn-time')?.addEventListener('click', async () => {
   const res = await httpClient.http.get('/time');
   log(`/time: ${JSON.stringify(res.data)}`);
 });
 
-document.getElementById('btn-express')?.addEventListener('click', async () => {
+doc?.getElementById('btn-express')?.addEventListener('click', async () => {
   const res = await fetch(`${location.origin}/express-hello`);
   log(`/express-hello: ${JSON.stringify(await res.json())}`);
 });
@@ -37,34 +62,13 @@ function log(message: string) {
   }
 }
 
-function setStatus(state: 'idle' | 'connecting' | 'connected' | 'disconnected', text: string) {
+function setStatus(
+  state: 'idle' | 'connecting' | 'connected' | 'disconnected',
+  text: string,
+) {
   if (!statusEl) return;
   statusEl.className = state;
   statusEl.innerHTML = `<span class="dot"></span>${text}`;
-}
-
-function draw() {
-  if (!ctx || !canvas) return;
-
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  players.forEach((player, sessionId) => {
-    const isMe = sessionId === room?.sessionId;
-
-    // Player circle
-    ctx.beginPath();
-    ctx.arc(player.x, player.y, 12, 0, Math.PI * 2);
-    ctx.fillStyle = isMe ? '#2563eb' : '#6b7280';
-    ctx.fill();
-
-    // Session ID label
-    ctx.fillStyle = '#9ca3af';
-    ctx.font = '10px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(sessionId.slice(0, 6), player.x, player.y + 24);
-  });
-
-  requestAnimationFrame(draw);
 }
 
 button?.addEventListener('click', async () => {
@@ -79,8 +83,7 @@ button?.addEventListener('click', async () => {
 
   try {
     const client = new Client<typeof server>(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
-    // room = await client.joinOrCreate('my_room');
-    room = await client.joinOrCreate('my_room_2');
+    room = await client.joinOrCreate('my_room');
 
     // allow reconnection immediately.
     room.reconnection.minUptime = 0;
@@ -89,26 +92,8 @@ button?.addEventListener('click', async () => {
     button.textContent = 'Leave';
     button.disabled = false;
 
-    // Sync players from state using Callbacks API
-    const callbacks = Callbacks.get(room);
-
-    callbacks.onAdd("players", (player, sessionId) => {
-      players.set(sessionId, { x: player.x, y: player.y });
-      callbacks.listen(player, "x", (value) => {
-        const p = players.get(sessionId);
-        if (p) p.x = value;
-      });
-      callbacks.listen(player, "y", (value) => {
-        const p = players.get(sessionId);
-        if (p) p.y = value;
-      });
-      log(`Player joined: ${sessionId}`);
-    });
-
-    callbacks.onRemove("players", (_, sessionId) => {
-      players.delete(sessionId);
-      log(`Player left: ${sessionId}`);
-    });
+    // Rendering reads room.state.players directly every frame, so decoded
+    // full snapshots and incremental patches always drive the same points.
 
     room.onLeave((code) => {
       setStatus('disconnected', `Disconnected (code: ${code})`);
@@ -116,7 +101,6 @@ button?.addEventListener('click', async () => {
       button.textContent = 'Join my_room';
       button.disabled = false;
       room = null;
-      players.clear();
     });
 
     room.onError((code, message) => {
@@ -146,7 +130,7 @@ button?.addEventListener('click', async () => {
       if (keys.has('ArrowUp') || keys.has('w')) y -= speed;
       if (keys.has('ArrowDown') || keys.has('s')) y += speed;
       if (x !== 0 || y !== 0) {
-        const me = players.get(room.sessionId);
+        const me = room.state.players.get(room.sessionId);
         room.send('move', { x: (me?.x ?? 0) + x, y: (me?.y ?? 0) + y });
       }
     }, 1000 / 30);
@@ -156,9 +140,6 @@ button?.addEventListener('click', async () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     });
-
-    // Start render loop
-    requestAnimationFrame(draw);
 
   } catch (e) {
     setStatus('disconnected', 'Connection failed');

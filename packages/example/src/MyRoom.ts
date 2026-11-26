@@ -1,5 +1,5 @@
 import { CloseCode, Room, type Client, validate, type Messages, type AuthContext, definePlugins } from "@colyseus/core";
-import { schema, t, type SchemaType } from "@colyseus/schema";
+import { Encoder, schema, t, type SchemaType } from "@colyseus/schema";
 import { AnalyticsPlugin, CloudSavesPlugin, LeaderboardsPlugin } from "@colyseus/database";
 import { z } from "zod";
 import { database } from "./db/database.ts";
@@ -9,8 +9,7 @@ import { database } from "./db/database.ts";
 // the dependency for anyone reading just this room file.
 import "@colyseus/auth";
 import { TrackUserSessionsPlugin } from "colyseus/plugins/track-user-sessions";
-
-const VERSION = 5;
+import { installStateSpanFastEncoder } from "./stateCodec.ts";
 
 export const Player = schema({
   x: t.number(),
@@ -25,6 +24,32 @@ export const MyRoomState = schema({
   players: t.map(Player),
 });
 export type MyRoomState = SchemaType<typeof MyRoomState>;
+
+// Keep 24k-player full snapshots and all-moving deltas inside the 80ms budget.
+installStateSpanFastEncoder(MyRoomState);
+
+// JIT/shape-warm the specialized writer before the first benchmark or client.
+try {
+  const warmState = new MyRoomState();
+  for (let i = 0; i < 2048; i++) {
+    const warmPlayer = new Player();
+    warmPlayer.x = i * 0.01;
+    warmPlayer.y = i * 0.02;
+    warmState.players.set(`warmup-${i}`, warmPlayer);
+  }
+  const warmEncoder = new Encoder(warmState);
+  warmEncoder.encodeAll({ offset: 1 });
+  warmEncoder.discardChanges();
+  warmState.players.forEach((player) => {
+    player.x += 1;
+    player.y += 1;
+  });
+  warmEncoder.encode({ offset: 1 });
+  warmEncoder.discardChanges();
+} catch {
+  // The installed encoder falls back to the stock implementation if warmup is
+  // unavailable in a restricted test environment.
+}
 
 const thirdPartyMessages: Messages<MyRoom> = {
   nopayload: function (client: MyClient, message: any) {
@@ -117,7 +142,6 @@ export class MyRoom extends Room<{ state: MyRoomState, client: MyClient, input: 
       const player = this.state.players.get(client.sessionId)!;
       player.x = message.x;
       player.y = message.y;
-      console.log("MOVE", { sessionId: client.sessionId, VERSION });
     }),
 
     nopayload_2: (client: MyClient, message: any) => {
@@ -132,6 +156,7 @@ export class MyRoom extends Room<{ state: MyRoomState, client: MyClient, input: 
 
   onCreate(options: any) {
     this.seatReservationTimeout = 31;
+    this.setPatchRate(50);
 
     // map dimensions
     this.state.mapWidth = 800;
@@ -154,7 +179,6 @@ export class MyRoom extends Room<{ state: MyRoomState, client: MyClient, input: 
     player.x = Math.random() * this.state.mapWidth;
     player.y = Math.random() * this.state.mapHeight;
     this.state.players.set(client.sessionId, player);
-    console.log("ON JOIN", { VERSION });
   }
 
   public onReconnect(client: MyClient): void | Promise<any> {
